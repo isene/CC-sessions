@@ -111,17 +111,53 @@ pub fn session_file_exists(session_id: &str, session_dir: &str) -> bool {
 // ------------------------------------------------------------------ //
 // Bookmarks
 
+/// Load the bookmarks. A missing file is an empty set. A file that exists
+/// but can't be read or parsed stops the program instead of being treated
+/// as empty, so the next save can't silently replace it.
 pub fn load_bookmarks() -> Map<String, Value> {
-    let raw = match fs::read_to_string(bookmarks_file()) {
-        Ok(s) => s,
-        Err(_) => return fresh(),
+    try_load_bookmarks().unwrap_or_else(|msg| die(&msg))
+}
+
+/// Print an error and exit. Never call this while a RawGuard is alive:
+/// exit skips its Drop and leaves the terminal in raw mode.
+pub fn die(msg: &str) -> ! {
+    eprintln!("cc-sessions: {}", msg);
+    std::process::exit(1);
+}
+
+pub fn try_load_bookmarks() -> Result<Map<String, Value>, String> {
+    let path = bookmarks_file();
+    let bad = |what: String| format!(
+        "{}: {}. Not changing anything; fix or move the file, then retry.",
+        path.display(), what);
+    // Readers don't take the lock, and a write that falls back to in-place
+    // (see write_atomic) is briefly half-done. Retry before calling the
+    // file damaged; a really damaged file still fails after ~0.2 s.
+    let mut attempt = 0;
+    let v = loop {
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(fresh()),
+            Err(e) => return Err(bad(format!("can't read it ({})", e))),
+        };
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => break v,
+            Err(_) if attempt < 4 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(bad(format!("not valid JSON ({})", e))),
+        }
     };
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return fresh() };
-    let Some(obj) = v.as_object() else { return fresh() };
+    let obj = v.as_object().ok_or_else(|| bad("not a JSON object".into()))?;
     if obj.contains_key("version") {
-        return obj.clone();
+        if !obj.get("sessions").map(|s| s.is_object()).unwrap_or(false) {
+            return Err(bad("\"sessions\" is missing or not an object".into()));
+        }
+        return Ok(obj.clone());
     }
-    // v1 migration: {path: [tags]} keyed by directory.
+    // v1 migration: {path: [tags]} keyed by directory. Done in memory; the
+    // next locked save persists it.
     let mut sessions = Map::new();
     for (path, tags) in obj {
         let key = detect_session_id(path, None)
@@ -131,8 +167,153 @@ pub fn load_bookmarks() -> Map<String, Value> {
     let mut new = Map::new();
     new.insert("version".into(), json!(2));
     new.insert("sessions".into(), Value::Object(sessions));
-    save_bookmarks(&new);
-    new
+    Ok(new)
+}
+
+/// Persist the v1 → v2 upgrade that try_load_bookmarks does in memory, so
+/// v1 bookmarks are pinned to a session id once instead of re-guessed (as
+/// "newest transcript in the directory") on every load. Call at startup,
+/// before this process takes the lock anywhere else: a second flock from
+/// the same process on another descriptor would block.
+pub fn upgrade_v1_file() {
+    let Ok(raw) = fs::read_to_string(bookmarks_file()) else { return };
+    let is_v1 = serde_json::from_str::<Value>(&raw).ok()
+        .and_then(|v| v.as_object().map(|o| !o.contains_key("version")))
+        .unwrap_or(false);
+    if !is_v1 { return; }
+    let Ok(_lock) = try_lock_bookmarks() else { return };
+    // Loaded again under the lock, in case another process upgraded it.
+    if let Ok(b) = try_load_bookmarks() { let _ = try_save_bookmarks(&b); }
+}
+
+/// Exclusive lock on the bookmarks file, released when dropped. Hold it
+/// across every load → modify → save so concurrent writers can't lose each
+/// other's changes.
+pub struct BookmarksLock(#[allow(dead_code)] fs::File);
+
+pub fn lock_bookmarks() -> BookmarksLock {
+    try_lock_bookmarks().unwrap_or_else(|msg| die(&msg))
+}
+
+/// Locks ~/.cc-sessions itself, opened read-only, so no lock file is needed
+/// and a directory the user can't write (left root-owned by an old sudo
+/// run) still locks. Gives up after 10 s rather than hang: `cl` waits in
+/// raw mode, where ^C doesn't work.
+pub fn try_lock_bookmarks() -> Result<BookmarksLock, String> {
+    use std::os::unix::io::AsRawFd;
+    let dir = config_dir();
+    ensure_dir(&dir);
+    let file = fs::File::open(&dir)
+        .map_err(|e| format!("can't open {} to lock it: {}", dir.display(), e))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(BookmarksLock(file));
+        }
+        let err = io::Error::last_os_error();
+        let busy = err.kind() == io::ErrorKind::WouldBlock
+            || err.kind() == io::ErrorKind::Interrupted;
+        if !busy {
+            return Err(format!("can't lock {}: {}", dir.display(), err));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("{} stayed locked by another cc-sessions process for 10 s; \
+                                try again", dir.display()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Follow a symlink chain to the file it ends at, even when that file
+/// doesn't exist yet (a dangling link), so the link itself is never
+/// replaced.
+fn resolve_links(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::read_link(&p) {
+            Ok(t) if t.is_absolute() => p = t,
+            Ok(t) => p = p.parent().map(|d| d.join(&t)).unwrap_or(t),
+            Err(_) => break,
+        }
+    }
+    p
+}
+
+/// Replace `path` with `contents` atomically: write a temp file in the
+/// same directory, then rename it over the target. Readers see the old or
+/// the new file, never a truncated one.
+/// * A symlink (even a dangling one) is written through; the link stays.
+/// * An existing file we may not write (e.g. chmod 444) is refused, as a
+///   plain write would be.
+/// * The old file's mode carries over, and its owner where we may set it
+///   (under sudo). The temp file is created 0600, so a private file's
+///   contents are never briefly world-readable.
+/// * Three cases fall back to writing in place, as the code before this
+///   did: a hard-linked file (a rename would split it from its other
+///   names), a directory we can't create the temp file in, and a target
+///   the rename may not replace (e.g. a macOS "deny delete" ACL). A
+///   crash mid-write can then leave the file truncated; the bookmarks
+///   loader refuses such a file rather than treating it as empty.
+/// * The rename path does not carry over extended attributes or ACLs.
+pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+    let target = resolve_links(path);
+    let existing = fs::metadata(&target).ok();
+    if existing.is_some() {
+        // Probe write permission without truncating.
+        fs::OpenOptions::new().write(true).open(&target)?;
+    }
+    let in_place = || -> io::Result<()> {
+        let mut f = fs::OpenOptions::new().write(true).truncate(true).open(&target)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()
+    };
+    if existing.as_ref().map(|md| md.nlink() > 1).unwrap_or(false) {
+        return in_place();
+    }
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = target.with_file_name(format!(".{}.tmp.{}", name, std::process::id()));
+    let _ = fs::remove_file(&tmp); // leftover from a killed run with our pid
+    let mode = if existing.is_some() { 0o600 } else { 0o666 }; // umask applies
+    let mut f = match fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && existing.is_some() => {
+            return in_place();
+        }
+        Err(e) => return Err(e),
+    };
+    let result = (|| {
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+        if let Some(md) = &existing {
+            // Through the open handle, not the path, so a swapped temp
+            // path can't redirect the chmod/chown.
+            f.set_permissions(md.permissions())?;
+            // Keep the owner (matters under sudo). Fails harmlessly when
+            // we aren't allowed to; the file is then ours.
+            unsafe { libc::fchown(f.as_raw_fd(), md.uid(), md.gid()); }
+        }
+        fs::rename(&tmp, &target)
+    })();
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            let refused = e.kind() == io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(libc::EPERM);
+            if refused && existing.is_some() { in_place() } else { Err(e) }
+        }
+    }
+}
+
+/// Create ~/.cc-sessions (or a subdirectory) and, under sudo, hand it to
+/// the real user, so later non-sudo runs can still create temp files in it.
+/// Directories left root-owned by older versions are handled by the
+/// in-place fallback in write_atomic.
+pub fn ensure_dir(dir: &Path) {
+    if fs::create_dir_all(dir).is_ok() { fix_ownership(dir); }
 }
 
 fn fresh() -> Map<String, Value> {
@@ -155,20 +336,27 @@ pub fn sessions_mut(b: &mut Map<String, Value>) -> &mut Map<String, Value> {
     b.get_mut("sessions").unwrap().as_object_mut().unwrap()
 }
 
+/// Write the bookmarks. Call only while holding `lock_bookmarks()`, with a
+/// map loaded under that same lock.
 pub fn save_bookmarks(b: &Map<String, Value>) {
-    let _ = fs::create_dir_all(config_dir());
+    try_save_bookmarks(b).unwrap_or_else(|msg| die(&msg))
+}
+
+pub fn try_save_bookmarks(b: &Map<String, Value>) -> Result<(), String> {
+    ensure_dir(&config_dir());
     let path = bookmarks_file();
-    if let Ok(s) = serde_json::to_string_pretty(&Value::Object(b.clone())) {
-        let _ = fs::write(&path, s);
-        fix_ownership(&path);
-    }
+    let s = serde_json::to_string_pretty(&Value::Object(b.clone()))
+        .map_err(|e| format!("couldn't encode bookmarks: {}", e))?;
+    write_atomic(&path, &s)
+        .map_err(|e| format!("couldn't save {}: {}", path.display(), e))?;
+    fix_ownership(&path);
+    Ok(())
 }
 
 /// When running under sudo, keep files owned by the real user.
 pub fn fix_ownership(path: &Path) {
-    let sudo_user = std::env::var("SUDO_USER").ok();
-    if unsafe { libc::geteuid() } != 0 && sudo_user.is_none() { return; }
-    let user = sudo_user.unwrap_or_else(|| "geir".into());
+    if unsafe { libc::geteuid() } != 0 { return; }
+    let Ok(user) = std::env::var("SUDO_USER") else { return };
     let Ok(cname) = std::ffi::CString::new(user) else { return };
     unsafe {
         let pw = libc::getpwnam(cname.as_ptr());
@@ -185,20 +373,16 @@ pub struct TagMatch { pub id: String, pub path: String }
 /// a workspace or colour, and the bus would need a "#pa" folder.
 pub fn clean_tag(t: &str) -> String { t.trim_start_matches('#').to_string() }
 
-pub fn find_session_by_tag(tag: &str) -> Option<TagMatch> {
+/// Every bookmark carrying `tag`, in file order.
+pub fn sessions_with_tag(b: &Map<String, Value>, tag: &str) -> Vec<TagMatch> {
     let tag = clean_tag(tag);
-    let tag = tag.as_str();
-    let b = load_bookmarks();
-    for (id, entry) in sessions(&b) {
-        let tags = entry.get("tags").and_then(|t| t.as_array());
-        if tags.map(|a| a.iter().any(|t| t.as_str() == Some(tag))).unwrap_or(false) {
-            return Some(TagMatch {
-                id: id.clone(),
-                path: entry.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string(),
-            });
-        }
-    }
-    None
+    sessions(b).iter()
+        .filter(|(_, entry)| entry_tags(entry).iter().any(|t| *t == tag))
+        .map(|(id, entry)| TagMatch {
+            id: id.clone(),
+            path: entry.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string(),
+        })
+        .collect()
 }
 
 pub fn entry_tags(entry: &Value) -> Vec<String> {
@@ -337,13 +521,15 @@ use std::os::unix::process::CommandExt;
 
 struct Item { id: String, path: String, tags: Vec<String>, exists: bool, running: bool }
 
-pub fn list_bookmarks() {
-    let b = load_bookmarks();
+/// Interactive picker. Errors come back to the caller instead of exiting
+/// here, so the terminal leaves raw mode before anything is printed.
+pub fn list_bookmarks() -> Result<(), String> {
+    let b = try_load_bookmarks()?;
     if sessions(&b).is_empty() {
         println!("No bookmarked sessions.");
         println!();
         println!("To bookmark a session, use '/bm tag1 tag2' in Claude Code.");
-        return;
+        return Ok(());
     }
     let running = running_session_ids();
     let mut items: Vec<Item> = sessions(&b).iter().map(|(id, e)| {
@@ -361,7 +547,8 @@ pub fn list_bookmarks() {
     println!("Select session (\u{2191}/\u{2193}/j/k move, J/K reorder, Enter select, d delete, q quit):\n");
     print!("{}", seq::HIDE);
     let raw = RawGuard::new();
-    let Some(raw) = raw else { print!("{}", seq::SHOW); return };
+    let Some(raw) = raw else { print!("{}", seq::SHOW); return Ok(()) };
+    let mut failure: Option<String> = None;
 
     let clear_line = format!("{}\r", seq::ERASE_LINE);
     let restore = |n: usize| {
@@ -386,12 +573,16 @@ pub fn list_bookmarks() {
             Key::MoveUp => if index > 0 {
                 items.swap(index, index - 1);
                 index -= 1;
-                rebuild_and_save(&items);
+                if let Err(e) = save_order(&items) {
+                    failure = Some(e); restore(items.len()); break;
+                }
             },
             Key::MoveDown => if index < items.len() - 1 {
                 items.swap(index, index + 1);
                 index += 1;
-                rebuild_and_save(&items);
+                if let Err(e) = save_order(&items) {
+                    failure = Some(e); restore(items.len()); break;
+                }
             },
             Key::Delete => {
                 let old_size = items.len();
@@ -400,8 +591,11 @@ pub fn list_bookmarks() {
                 let _ = std::io::stdout().flush();
                 let confirm = matches!(read_key(&raw), Key::Char(b'y') | Key::Char(b'Y'));
                 if confirm {
+                    if let Err(e) = delete_saved(&items[index].id) {
+                        print!("{}{}", clear_line, seq::up(old_size as u16));
+                        failure = Some(e); restore(old_size); break;
+                    }
                     items.remove(index);
-                    rebuild_and_save(&items);
                     if index >= items.len() && index > 0 { index = items.len() - 1; }
                     if items.is_empty() {
                         print!("{}", seq::up(old_size as u16));
@@ -434,17 +628,37 @@ pub fn list_bookmarks() {
     }
     print!("{}", seq::SHOW);
     let _ = std::io::stdout().flush();
+    // `raw` drops when this returns, before the caller prints any error.
+    failure.map_or(Ok(()), Err)
 }
 
-fn rebuild_and_save(items: &[Item]) {
-    let mut sessions = serde_json::Map::new();
+/// Persist the picker's order without trusting its snapshot of the file:
+/// re-read under the lock, put the picker's ids first in its order, and
+/// keep everything else (bookmarks added since the picker opened) after
+/// them. Ids deleted on disk meanwhile stay deleted.
+fn save_order(items: &[Item]) -> Result<(), String> {
+    let _lock = try_lock_bookmarks()?;
+    let mut b = try_load_bookmarks()?;
+    let current = std::mem::take(sessions_mut(&mut b));
+    let mut reordered = Map::new();
     for it in items {
-        sessions.insert(it.id.clone(), json!({ "path": it.path, "tags": it.tags }));
+        if let Some(e) = current.get(&it.id) {
+            reordered.insert(it.id.clone(), e.clone());
+        }
     }
-    let mut b = serde_json::Map::new();
-    b.insert("version".into(), json!(2));
-    b.insert("sessions".into(), Value::Object(sessions));
-    save_bookmarks(&b);
+    for (id, e) in current {
+        if !reordered.contains_key(&id) { reordered.insert(id, e); }
+    }
+    *sessions_mut(&mut b) = reordered;
+    try_save_bookmarks(&b)
+}
+
+/// Remove one bookmark, re-reading the file under the lock first.
+fn delete_saved(id: &str) -> Result<(), String> {
+    let _lock = try_lock_bookmarks()?;
+    let mut b = try_load_bookmarks()?;
+    sessions_mut(&mut b).shift_remove(id);
+    try_save_bookmarks(&b)
 }
 
 
@@ -453,40 +667,22 @@ pub fn resume_session(session_id: &str, path: &str) {
         println!("Error: Directory not found: {}", path);
         std::process::exit(1);
     }
-    let mut session_id = session_id.to_string();
-    let mut b = load_bookmarks();
-    let mut entry = sessions(&b).get(&session_id).cloned();
-
-    // Auto-migrate: if the bookmarked transcript is gone and a newer one
-    // exists (context continuation), follow it. A newer transcript while
-    // the original still exists is NOT a continuation.
-    if !session_id.starts_with("path:") {
-        let session_dir = resolve_session_dir(path);
-        let newest = detect_session_id(&session_dir, None);
-        let original_gone = find_transcript(&session_id).is_none();
-        if original_gone {
-            if let (Some(newest_id), Some(e)) = (newest, entry.clone()) {
-                if newest_id != session_id {
-                    println!("{}", dim("Session was continued — following to latest."));
-                    let s = sessions_mut(&mut b);
-                    s.shift_remove(&session_id);
-                    s.insert(newest_id.clone(), e.clone());
-                    save_bookmarks(&b);
-                    let _ = fs::remove_file(resume_dir().join(format!("{}.json", session_id)));
-                    session_id = newest_id;
-                    entry = Some(e);
-                }
-            }
-        }
-    }
+    // Always resume the bookmarked id. This used to switch to the newest
+    // transcript in the directory when the bookmarked one wasn't found,
+    // which picks an unrelated session whenever the directory holds
+    // several, and re-pointed the bookmark at it for good. "Not found"
+    // is also wrong when transcripts live elsewhere (CLAUDE_CONFIG_DIR).
+    // If the session really is gone, claude says so. Continuations are
+    // followed by cc-bookmark, which knows the running session's id.
+    let entry = sessions(&load_bookmarks()).get(session_id).cloned();
 
     // Breadcrumb so cc-bookmark can track continuations after context resets.
     let tags = entry.as_ref().map(|e| entry_tags(e)).unwrap_or_default();
     if entry.is_some() && !session_id.starts_with("path:") {
-        let _ = fs::create_dir_all(resume_dir());
+        ensure_dir(&resume_dir());
         let crumb = resume_dir().join(format!("{}.json", session_id));
         if let Ok(s) = serde_json::to_string(&tags) {
-            let _ = fs::write(&crumb, s);
+            let _ = write_atomic(&crumb, &s);
             fix_ownership(&crumb);
         }
     }

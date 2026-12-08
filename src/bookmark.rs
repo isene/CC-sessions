@@ -8,7 +8,10 @@ use serde_json::json;
 use std::fs;
 
 fn main() {
-    let _ = fs::create_dir_all(config_dir());
+    ensure_dir(&config_dir());
+    upgrade_v1_file(); // before taking the lock below
+    // Held until exit: every load → modify → save below runs under it.
+    let _lock = lock_bookmarks();
     let mut bookmarks = load_bookmarks();
 
     // Set by the `cc` wrapper — the session id we resumed.
@@ -38,12 +41,17 @@ fn main() {
             cwd = launch;
         }
         session_id = Some(current_id.clone());
-        // Context continuation while running under `cc`: migrate the old entry.
+        // Context continuation while running under `cc`: migrate the old
+        // entry. Only when the old transcript is gone (otherwise this is a
+        // different live session, e.g. after /resume) and the new id has
+        // no bookmark of its own (moving would then discard one of them).
         if let Some(oid) = original_id.clone() {
-            if oid != current_id {
+            if oid != current_id
+                && find_transcript(&oid).is_none()
+                && !sessions(&bookmarks).contains_key(&current_id)
+            {
                 if let Some(old) = sessions_mut(&mut bookmarks).shift_remove(&oid) {
-                    sessions_mut(&mut bookmarks)
-                        .entry(current_id.clone()).or_insert(old);
+                    sessions_mut(&mut bookmarks).insert(current_id.clone(), old);
                     save_bookmarks(&bookmarks);
                     let _ = fs::remove_file(resume_dir().join(format!("{}.json", oid)));
                 }
@@ -60,22 +68,27 @@ fn main() {
         tags.clear();
     }
 
+    let id_known = std::env::var("CLAUDE_CODE_SESSION_ID").is_ok();
     if tags.is_empty() {
-        query_mode(&mut bookmarks, original_id.as_deref(), session_id.as_deref(), &cwd);
+        query_mode(&mut bookmarks, original_id.as_deref(), session_id.as_deref(), &cwd, id_known);
     } else {
         bookmark_mode(&mut bookmarks, original_id.as_deref(), session_id.as_deref(), &cwd, tags);
     }
 }
 
 fn query_mode(bookmarks: &mut serde_json::Map<String, serde_json::Value>,
-              original_id: Option<&str>, session_id: Option<&str>, cwd: &str) {
+              original_id: Option<&str>, session_id: Option<&str>, cwd: &str,
+              id_known: bool) {
     if let Some(oid) = original_id {
         if let Some(entry) = sessions(bookmarks).get(oid).cloned() {
             // Continued only if the original transcript is GONE and a
             // newer one exists. A newer sibling alone is NOT continuation.
+            // Never move onto a session that has its own bookmark: the
+            // insert would replace it.
             let original_gone = !session_file_exists(oid, cwd);
             match session_id {
-                Some(sid) if original_gone && sid != oid => {
+                Some(sid) if original_gone && sid != oid
+                    && !sessions(bookmarks).contains_key(sid) => {
                     let tags = entry_tags(&entry);
                     let s = sessions_mut(bookmarks);
                     s.shift_remove(oid);
@@ -89,7 +102,16 @@ fn query_mode(bookmarks: &mut serde_json::Map<String, serde_json::Value>,
             return;
         }
         // Session id changed (compaction/reset): bookmark sits on the
-        // original id. Recover tags from env or breadcrumb.
+        // original id. Recover tags from env or breadcrumb. Only when the
+        // running session's id is unknown (Claude Code before 2.1): with
+        // CLAUDE_CODE_SESSION_ID set, `oid` already is the running
+        // session, and an unbookmarked one (e.g. reached via /resume)
+        // must stay unbookmarked rather than get the resumed session's
+        // tags on whatever transcript is newest.
+        if id_known {
+            println!("No bookmark for this session. Usage: /bm tag1 tag2 ...");
+            return;
+        }
         let resume_tags: Option<Vec<String>> = std::env::var("CC_RESUME_TAGS").ok()
             .map(|s| s.split(',').map(str::to_string).collect())
             .or_else(|| {
