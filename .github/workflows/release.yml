@@ -21,12 +21,12 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04
             suffix: linux-aarch64
-          - target: x86_64-apple-darwin
+          # Both Mac binaries come from one Mac machine. GitHub is often
+          # short of them, and a second Mac job could wait 15 minutes and
+          # be cancelled, which stopped the whole release.
+          - target: x86_64-apple-darwin,aarch64-apple-darwin
             os: macos-latest
-            suffix: macos-x86_64
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            suffix: macos-aarch64
+            suffix: macos
 
     steps:
       - uses: actions/checkout@v4
@@ -53,14 +53,18 @@ jobs:
 
       - name: Build
         working-directory: CC-sessions
-        run: cargo build --release --target ${{ matrix.target }}
+        run: for t in $(echo "${{ matrix.target }}" | tr , ' '); do cargo build --release --target "$t"; done
 
       - name: Package
         working-directory: CC-sessions
         run: |
-          for bin in cc cl cc-bookmark; do
-            cp target/${{ matrix.target }}/release/$bin $bin-${{ matrix.suffix }}
-            chmod +x $bin-${{ matrix.suffix }}
+          # x86_64-apple-darwin becomes macos-x86_64, and so on.
+          for t in $(echo "${{ matrix.target }}" | tr , ' '); do
+            case $t in *linux*) os=linux ;; *) os=macos ;; esac
+            for bin in cc cl cc-bookmark; do
+              cp target/$t/release/$bin $bin-$os-${t%%-*}
+              chmod +x $bin-$os-${t%%-*}
+            done
           done
 
       - name: Upload artifact
@@ -68,9 +72,9 @@ jobs:
         with:
           name: binaries-${{ matrix.suffix }}
           path: |
-            CC-sessions/cc-${{ matrix.suffix }}
-            CC-sessions/cl-${{ matrix.suffix }}
-            CC-sessions/cc-bookmark-${{ matrix.suffix }}
+            CC-sessions/cc-${{ matrix.suffix }}*
+            CC-sessions/cl-${{ matrix.suffix }}*
+            CC-sessions/cc-bookmark-${{ matrix.suffix }}*
 
   release:
     name: Create Release
