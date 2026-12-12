@@ -1,10 +1,10 @@
 //! cc — Claude Code session manager.
 //!
 //!   cc              Continue session in current dir, or start new
-//!   cc <tag>        Resume session bookmarked with <tag>
+//!   cc <tag>        Resume the session bookmarked with <tag> (none if several match)
 //!   cc -l, --list   Interactive list of bookmarked sessions
 //!   cc -C, --current  Show currently running Claude Code sessions
-//!   cc -d, --delete <tag>  Delete bookmark matching <tag>
+//!   cc -d, --delete <tag>  Delete the bookmark with <tag> (none if several match)
 //!   cc -h, --help   Show help
 
 use cc_sessions::*;
@@ -15,16 +15,19 @@ use std::path::PathBuf;
 
 fn main() {
     ensure_setup();
+    upgrade_v1_file();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("-h") | Some("--help") => show_help(),
-        Some("-l") | Some("--list") => list_bookmarks(),
+        Some("-l") | Some("--list") => {
+            if let Err(msg) = list_bookmarks() { die(&msg) }
+        }
         Some("-C") | Some("--current") => show_current_sessions(),
         Some("-d") | Some("--delete") => match args.get(1) {
             Some(tag) => delete_bookmark_by_tag(tag),
             None => {
                 println!("Usage: cc -d <tag>");
-                println!("Delete bookmark matching the given tag.");
+                println!("Delete the bookmark with the given tag (none if several match).");
                 std::process::exit(1);
             }
         },
@@ -34,7 +37,7 @@ fn main() {
 }
 
 fn ensure_setup() {
-    let _ = fs::create_dir_all(config_dir());
+    ensure_dir(&config_dir());
     // Install the /bm command definition on first run. The source ships
     // next to the repo the binary was built from: walk up from the
     // executable until a commands/bm.md appears.
@@ -65,9 +68,25 @@ fn find_bm_source() -> Option<PathBuf> {
 fn ensure_permission() {
     const PERM: &str = "Bash(cc-bookmark:*)";
     let settings_file = home().join(".claude/settings.json");
-    let mut settings: Value = fs::read_to_string(&settings_file).ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
+    // Start from {} only when the file doesn't exist. A file that exists
+    // but can't be read or parsed is left alone: rewriting it from {}
+    // would delete every other setting in it.
+    let mut settings: Value = match fs::read_to_string(&settings_file) {
+        Ok(s) => match serde_json::from_str(&s) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("cc-sessions: not adding the /bm permission: {} isn't valid JSON ({}).",
+                          settings_file.display(), e);
+                return;
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => {
+            eprintln!("cc-sessions: not adding the /bm permission: can't read {} ({}).",
+                      settings_file.display(), e);
+            return;
+        }
+    };
     let Some(obj) = settings.as_object_mut() else { return };
     let perms = obj.entry("permissions").or_insert_with(|| json!({}));
     let Some(perms) = perms.as_object_mut() else { return };
@@ -76,25 +95,53 @@ fn ensure_permission() {
     if !arr.iter().any(|v| v.as_str() == Some(PERM)) {
         arr.push(json!(PERM));
         if let Some(dir) = settings_file.parent() { let _ = fs::create_dir_all(dir); }
+        // Follows links: a dangling symlink's target is new too.
+        let is_new = fs::metadata(&settings_file).is_err();
         if let Ok(s) = serde_json::to_string_pretty(&settings) {
-            let _ = fs::write(&settings_file, s);
-            println!("Added auto-accept permission for /bm command");
-            println!();
+            match write_atomic(&settings_file, &s) {
+                Ok(()) => {
+                    // An existing file keeps its owner (write_atomic); a
+                    // new one made under sudo goes to the real user.
+                    if is_new { fix_ownership(&settings_file); }
+                    println!("Added auto-accept permission for /bm command");
+                    println!();
+                }
+                // Read-only on purpose (managed dotfiles, read-only store,
+                // link into a missing directory): stay quiet, as before,
+                // rather than warn on every run.
+                Err(e) if matches!(e.kind(),
+                    std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+                    | std::io::ErrorKind::NotFound) => {}
+                Err(e) => eprintln!("cc-sessions: couldn't update {}: {}",
+                                    settings_file.display(), e),
+            }
         }
     }
 }
 
 fn delete_bookmark_by_tag(tag: &str) {
-    match find_session_by_tag(tag) {
-        Some(m) => {
-            let mut b = load_bookmarks();
+    let _lock = lock_bookmarks();
+    let mut b = load_bookmarks();
+    let matches = sessions_with_tag(&b, tag);
+    match matches.as_slice() {
+        [] => {
+            println!("No session found with tag '{}'", tag);
+            std::process::exit(1);
+        }
+        [m] => {
             sessions_mut(&mut b).shift_remove(&m.id);
             save_bookmarks(&b);
             println!("Deleted bookmark: {}", m.path);
             println!("  (was tagged: {})", tag);
         }
-        None => {
-            println!("No session found with tag '{}'", tag);
+        many => {
+            println!("{} bookmarks are tagged '{}'; not deleting any:", many.len(), tag);
+            for m in many {
+                let tags = sessions(&b).get(&m.id).map(entry_tags).unwrap_or_default();
+                println!("  {}  [{}]", m.path, tags.join(", "));
+            }
+            println!("Delete with a tag only one of them has, or use 'd' in cl.");
             std::process::exit(1);
         }
     }
@@ -127,10 +174,10 @@ Easily bookmark and resume Claude Code sessions with tags.
 
 USAGE:
   cc                     Continue session in current dir, or start new
-  cc <tag>               Resume session bookmarked with <tag>
+  cc <tag>               Resume the session bookmarked with <tag> (none if several match)
   cc -l, --list          Interactive list of bookmarked sessions
   cc -C, --current       Show currently running Claude Code sessions
-  cc -d, --delete <tag>  Delete bookmark matching <tag>
+  cc -d, --delete <tag>  Delete the bookmark with <tag> (none if several match)
   cc -h, --help          Show this help
 
 BOOKMARKING (inside Claude Code):
@@ -154,13 +201,25 @@ FIRST RUN:
 }
 
 fn resume_by_tag(tag: &str) {
-    match find_session_by_tag(tag) {
-        Some(m) => resume_session(&m.id, &m.path),
-        None => {
+    let b = load_bookmarks();
+    let matches = sessions_with_tag(&b, tag);
+    match matches.as_slice() {
+        [m] => resume_session(&m.id, &m.path),
+        [_, _, ..] => {
+            // Resuming the first match would silently pick one, e.g. the
+            // old session after a continued one was re-bookmarked.
+            println!("{} bookmarks are tagged '{}'; not resuming any:", matches.len(), tag);
+            for m in &matches {
+                let tags = sessions(&b).get(&m.id).map(entry_tags).unwrap_or_default();
+                println!("  {}  [{}]", m.path, tags.join(", "));
+            }
+            println!("Use a tag only one of them has, or pick one in cl.");
+            std::process::exit(1);
+        }
+        [] => {
             println!("No session found with tag '{}'", tag);
             println!();
             println!("Available tags:");
-            let b = load_bookmarks();
             if sessions(&b).is_empty() {
                 println!("  (none - use '/bm tag1 tag2' in Claude Code to bookmark)");
             } else {

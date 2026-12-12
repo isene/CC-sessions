@@ -20,8 +20,14 @@ sessions with meaningful names and quickly resume them. Part of the
 - **Resume sessions** with `cc tag` from anywhere
 - **Interactive list** with `cc -l` or `cl` (arrow keys or j/k, J/K to reorder)
 - **Running indicator** shows green `●` next to active sessions
-- **Auto-follow continuations** — when Claude creates a new session id
-  (context reset), the bookmark follows automatically
+- **Auto-follow continuations** — when Claude continues a session under a
+  new id (context reset), the old transcript is gone, and the new id has
+  no bookmark yet, running `/bm` or `/bm?` in the new session moves the
+  bookmark to it. If the old transcript still exists, the bookmark stays
+  on the old session (that looks the same as switching sessions with
+  `/resume`). To move it yourself, run `/bm` with your tags in the new
+  session, then delete the old entry with `d` in `cl`; until then,
+  `cc <tag>` lists both instead of guessing
 - **Delete bookmarks** with `d` in the list or `cc -d tag`
 - **Auto-install** of the `/bm` command and permission on first run
 - **Single static binaries** — no interpreter, instant startup
@@ -52,11 +58,11 @@ Inside a Claude Code session, use the `/bm` command:
 
 ```bash
 cc                     # Continue session in current dir, or start new
-cc <tag>               # Resume session bookmarked with <tag>
+cc <tag>               # Resume the session bookmarked with <tag> (none if several match)
 cc -l, --list          # Interactive list (↑/↓/j/k, J/K reorder, Enter, d, q)
 cl                     # Shorthand for cc -l
 cc -C, --current       # Show currently running Claude Code sessions
-cc -d, --delete <tag>  # Delete bookmark matching <tag>
+cc -d, --delete <tag>  # Delete the bookmark with <tag> (none if several match)
 cc -h, --help          # Show help
 ```
 

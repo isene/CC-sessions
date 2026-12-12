@@ -6,6 +6,52 @@
 - `/bm #pa` stored the tag as "#pa". fleet reads a '#' as a comment, so that
   session could never get a workspace or colour. cc-bookmark now drops a
   leading '#', and `cc #pa` / `cc -d #pa` find the plain tag.
+- Bookmarks could be lost:
+  - A damaged or empty `bookmarks.json` was read as empty and replaced on
+    the next save. It is now left alone, with an error naming the file.
+  - Two processes saving at once lost one's change. Every load-modify-save
+    now holds an flock on `~/.cc-sessions` (waiting at most 10 s), and
+    files are written atomically (temp file + rename). Writes fall back to
+    in place, as before, for a hard-linked file, a directory the temp file
+    can't be created in, or a file the rename may not replace (e.g. a
+    macOS "deny delete" ACL). The atomic path doesn't keep extended
+    attributes or ACLs. Readers retry briefly before calling a file
+    damaged, since an in-place write is momentarily half-done.
+  - `cl` saved the list it read on opening, erasing bookmarks added from
+    other panes meanwhile. It now re-reads the file before each save.
+  - `cc-bookmark` moved a bookmark to the running session whenever
+    `CC_SESSION_ID` differed from `CLAUDE_CODE_SESSION_ID`, even when the
+    old session still existed, and dropped it if the new id already had
+    one. It now moves only when the old transcript is gone.
+  - With `CLAUDE_CODE_SESSION_ID` set (Claude Code 2.1+), `/bm?` in an
+    unbookmarked session no longer guesses: it used to copy the resumed
+    session's tags onto the newest other transcript in the directory.
+  - A continuation move (`/bm?`, or the automatic one) no longer replaces
+    a bookmark the target session already has. Exception, unchanged:
+    without `CLAUDE_CODE_SESSION_ID` (Claude Code before 2.1),
+    `cc-bookmark` must guess the running session as the newest transcript,
+    and `/bm <tags>` writes onto that guess.
+  - With `CLAUDE_CONFIG_DIR` set, transcripts aren't under
+    `~/.claude/projects`, so "old transcript gone" always holds and the
+    move happens on every session switch, as before (it still never
+    replaces an existing bookmark).
+- `cc <tag>` no longer switches to the newest transcript in the directory
+  when the bookmarked one isn't found (that picked unrelated sessions and
+  re-pointed the bookmark). It resumes the bookmarked id; claude reports
+  it if the session is gone.
+- `cc <tag>` resumed the first of several bookmarks sharing the tag. It
+  now lists them and resumes none; pick one in `cl`.
+- An unreadable or invalid `~/.claude/settings.json` was replaced by a file
+  holding only the `/bm` permission. It is now left alone, with a warning.
+  Writes go through symlinks (dangling ones too) and hard links, keep the
+  file's mode (and its owner under sudo), and still refuse, silently as
+  before, a file the user can't write.
+- `cc -d <tag>` deleted the first of several bookmarks sharing the tag. It
+  now lists them and deletes none.
+- Under sudo without `SUDO_USER`, files were chowned to a hard-coded user.
+  Ownership is now fixed only for `SUDO_USER`, and `~/.cc-sessions` and
+  `resumed/` created under sudo get it too (`~/.claude`,
+  `~/.claude/commands` and `bm.md` still don't).
 
 ## [2.0.0] - 2026-07-22
 
